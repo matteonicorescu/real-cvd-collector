@@ -1,14 +1,23 @@
-"""Hourly buying and selling counted from every trade (Alpaca SIP, regular hours), saved to a private R2 bucket.
+"""Buying and selling counted from every trade (Alpaca SIP, regular hours) by hour AND price level, saved to a private R2 bucket.
 
 The bucket says what to do, so nothing here names a stock:
   requests/<any>.json  {"symbol": "...", "from": "YYYY-MM-DD"}   one-off, deleted when done
   daily.json           {"symbols": [...], "from": "YYYY-MM-DD"}  kept up to date on every run
-Result: data/<symbol>.json.gz. Newest days come first, judged by up / down ticks; a second pass redoes them against the
-bid and ask. This runs in a public log, so it NEVER prints a symbol, a web address or an error message.
+Result, per symbol:
+  data/<symbol>/index.json.gz     {"step", "tiers", "days": {date: quoted 0/1}, "pending"}
+  data/<symbol>/<YYYY-MM>.json.gz {date: {"q", "all", "n", "h": {hour: [level, cell, volume, net, ...]}, "big": [...]}}
+    level: price = (1 + STEP) ** level, the same grid every day, so days add up into a volume profile
+    cell:  venue (0 exchange, 1 off) * 10 + place (0 at / beyond the bid or ask, 1 between) * 5 + dollar size 0-4
+    big:   every trade of BIG dollars or more: [second, price, shares, side, cell]
+    all, n: every share and trade seen, including ones with no side, to check a day is complete
+Prices and shares are as traded (a later split is for the reader to apply).
+Newest days come first, judged by up / down ticks; a second pass redoes them against the bid and ask. A day is listed in
+the index only after its figures are saved, so a stopped run repeats work and never skips it.
+This runs in a public log, so it NEVER prints a symbol, a web address or an error message.
 
 Env: APCA_API_KEY_ID, APCA_API_SECRET_KEY, and R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET
 (or STORE_DIR, a local folder, for testing)."""
-import gzip, hashlib, hmac, json, os, pathlib, re, threading, time, urllib.error, urllib.parse, urllib.request
+import gzip, hashlib, hmac, json, math, os, pathlib, re, threading, time, urllib.error, urllib.parse, urllib.request
 from xml.etree import ElementTree
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +26,7 @@ from zoneinfo import ZoneInfo
 
 NY = ZoneInfo("America/New_York")
 TIERS = [0, 100_000, 250_000, 500_000, 1_000_000]  # dollars a trade
+STEP, BIG = 0.001, 1_000_000
 NO_SIDE = set("OQM6ZU4W")  # auctions, out-of-sequence and averaged prints can't have a side
 CHUNK, BUDGET = 5, float(os.environ.get("BUDGET_MIN", 290)) * 60
 SYMBOL = re.compile(r"^[A-Z]{1,6}(\.[A-Z]{1,2})?$")
@@ -120,20 +130,21 @@ def ns(t):
     return b * 1_000_000_000 + (int(frac.ljust(9, "0")) if frac else 0)
 
 def count(trades, quotes=None):
-    """hour -> 40 numbers: volume and bought-minus-sold for venue (exchange, off) x place (at / beyond the bid or ask,
-    between) x dollar size. `quotes` None: sides come from up / down ticks, and everything sits in "at / beyond"."""
-    hours = {}
+    """One day: (hour -> {(level, cell): [volume, bought minus sold]}, big trades, all shares, all trades).
+    `quotes` None: sides come from up / down ticks, and everything counts as "at / beyond"."""
+    hours, big, shares, n = {}, [], 0, 0
     quotes = iter(quotes or ())
     nxt = next(quotes, None)
     bid = ask = None
-    last, way = None, 0
+    last, way, per = None, 0, math.log1p(STEP)
     for tr in trades:
         t = ns(tr["t"])
         while nxt is not None and ns(nxt["t"]) < t:
             if nxt["bp"] > 0 and nxt["ap"] >= nxt["bp"]: bid, ask = nxt["bp"], nxt["ap"]  # a crossed quote is skipped
             nxt = next(quotes, None)
-        if NO_SIDE & set(tr.get("c") or []): continue
         size, price = tr["s"], tr["p"]
+        shares += size; n += 1
+        if price <= 0 or NO_SIDE & set(tr.get("c") or []): continue
         if last is not None and price != last: way = 1 if price > last else -1
         last = price
         side, between = way, 0
@@ -142,12 +153,22 @@ def count(trades, quotes=None):
             if abs(price - mid) > 1e-9: side = 1 if price > mid else -1
             between = int(bid + 1e-9 < price < ask - 1e-9)
         cell = (tr.get("x") == "D") * 10 + between * 5 + bisect_right(TIERS, price * size) - 1
-        start = (t // 1_000_000_000 - 1800) // 3600 * 3600 + 1800  # hours start at :30, like the chart's
+        sec = t // 1_000_000_000
+        start = (sec - 1800) // 3600 * 3600 + 1800  # hours start at :30, like the chart's
         row = hours.get(start)
-        if row is None: row = hours[start] = [0] * 40
-        row[2 * cell] += size
-        row[2 * cell + 1] += side * size
-    return [[h, *hours[h]] for h in sorted(hours)]
+        if row is None: row = hours[start] = {}
+        key = (math.floor(math.log(price) / per), cell)
+        at = row.get(key)
+        if at is None: at = row[key] = [0, 0]
+        at[0] += size
+        at[1] += side * size
+        if price * size >= BIG: big.append([sec, price, size, side, cell])
+    return hours, big, shares, n
+
+def packed(day, quoted):
+    hours, big, shares, n = day
+    return {"q": int(quoted), "all": shares, "n": n, "big": big,
+            "h": {str(h): [v for (level, cell), (vol, net) in sorted(hours[h].items()) for v in (level, cell, vol, net)] for h in sorted(hours)}}
 
 def session(date):
     d = datetime.fromisoformat(date).replace(tzinfo=NY)
@@ -157,7 +178,9 @@ def session(date):
 def one_day(sym, date, quoted):
     early, opened, closed = session(date)
     quotes = pages(sym, "quotes", start=early, end=closed) if quoted else None
-    return count(pages(sym, "trades", start=opened, end=closed), quotes)
+    day = count(pages(sym, "trades", start=opened, end=closed), quotes)
+    if not day[0]: raise IOError("an empty day")  # the stock has a daily candle, so trades are missing: ask again later
+    return day
 
 def trading_days(sym, start):
     now = datetime.now(NY)
@@ -166,13 +189,27 @@ def trading_days(sym, start):
     return [d for d in (b["t"][:10] for b in bars) if start <= d <= done_today.isoformat()]
 
 
-def load(store, sym):
-    raw = store.get(f"data/{sym}.json.gz")
-    if raw is None: return {"v": 1, "tiers": TIERS, "days": {}}
+def read(store, key):
+    raw = store.get(key)  # None only when it isn't there; a failed read raises, so nothing gets written over
+    if raw is None: return None
     return json.loads(gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw)
 
-def save(store, sym, doc):
-    store.put(f"data/{sym}.json.gz", gzip.compress(json.dumps(doc, separators=(",", ":")).encode(), 6), zipped=True)
+def write(store, key, doc):
+    store.put(key, gzip.compress(json.dumps(doc, separators=(",", ":")).encode(), 6), zipped=True)
+
+def load(store, sym):
+    return read(store, f"data/{sym}/index.json.gz") or {"v": 2, "step": STEP, "big": BIG, "tiers": TIERS, "days": {}}
+
+def save(store, sym, index, got, left):
+    """the month files first, the index last: a day is listed only once its figures are in"""
+    for month in sorted({d[:7] for d in got}):
+        key = f"data/{sym}/{month}.json.gz"
+        doc = read(store, key) or {}
+        doc.update({d: v for d, v in got.items() if d[:7] == month})
+        write(store, key, doc)
+    index["days"].update({d: v["q"] for d, v in got.items()})
+    index["pending"] = left
+    write(store, f"data/{sym}/index.json.gz", index)
 
 def jobs(store):
     """(request key or None, symbol, first day) — one-offs first, then the daily list"""
@@ -197,7 +234,7 @@ def jobs(store):
 
 def run(store):
     t0, days_of, broken, done = time.time(), {}, set(), 0
-    docs = {}  # only this job writes them, so each is read once: reads are billed by the call
+    docs, retries = {}, 0  # only this job writes the indexes, so each is read once: reads are billed by the call
     while time.time() - t0 < BUDGET:
         queue = list(enumerate(jobs(store)))  # read afresh each time, so a new request jumps the line
         pick = None
@@ -212,7 +249,7 @@ def run(store):
                     except Exception as e:
                         broken |= {(sym, False), (sym, True)}
                         print(f"item {n}: could not start ({type(e).__name__})", flush=True); continue
-                    todo = [d for d in reversed(days_of[sym, start]) if d not in doc["days"] or (quoted and not doc["days"][d]["q"])]
+                    todo = [d for d in reversed(days_of[sym, start]) if d not in doc["days"] or (quoted and not doc["days"][d])]
                     if not todo:
                         if quoted and key: store.delete(key)
                         continue
@@ -220,16 +257,22 @@ def run(store):
                     if pick is None or todo[0] > pick[4][0]: pick = (n, sym, quoted, doc, todo[:CHUNK], len(todo))
                 if pick: break
             if pick: break
-        if not pick: break
+        if not pick:
+            if not broken or retries >= 2: break
+            retries += 1; broken.clear(); time.sleep(60)  # go back for whatever failed
+            continue
         n, sym, quoted, doc, chunk, left = pick
         def get(date):
             try: return date, one_day(sym, date, quoted)
             except Exception as e:
                 print(f"item {n}: a day failed ({type(e).__name__})", flush=True); return date, None
-        with ThreadPoolExecutor(len(chunk)) as ex: got = [(d, h) for d, h in ex.map(get, chunk) if h is not None]
-        for date, hours in got: doc["days"][date] = {"q": int(quoted), "h": hours}
-        doc["pending"] = left - len(got)
-        save(store, sym, doc)
+        with ThreadPoolExecutor(len(chunk)) as ex: got = {d: packed(day, quoted) for d, day in ex.map(get, chunk) if day is not None}
+        try:
+            if got: save(store, sym, doc, got, left - len(got))
+        except Exception as e:
+            docs.pop(sym, None)  # read it again: what is in the bucket is what counts
+            broken.add((sym, quoted))
+            print(f"item {n}: could not save ({type(e).__name__})", flush=True); continue
         done += len(got)
         if len(got) < len(chunk): broken.add((sym, quoted))  # try again next run rather than loop on it
         print(f"item {n}: {len(got)} days {'with quotes' if quoted else 'by ticks'}, {left - len(got)} left", flush=True)
