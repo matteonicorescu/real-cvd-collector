@@ -1,0 +1,239 @@
+"""Hourly buying and selling counted from every trade (Alpaca SIP, regular hours), saved to a private R2 bucket.
+
+The bucket says what to do, so nothing here names a stock:
+  requests/<any>.json  {"symbol": "...", "from": "YYYY-MM-DD"}   one-off, deleted when done
+  daily.json           {"symbols": [...], "from": "YYYY-MM-DD"}  kept up to date on every run
+Result: data/<symbol>.json.gz. Newest days come first, judged by up / down ticks; a second pass redoes them against the
+bid and ask. This runs in a public log, so it NEVER prints a symbol, a web address or an error message.
+
+Env: APCA_API_KEY_ID, APCA_API_SECRET_KEY, and R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET
+(or STORE_DIR, a local folder, for testing)."""
+import gzip, hashlib, hmac, json, os, pathlib, re, threading, time, urllib.error, urllib.parse, urllib.request
+from xml.etree import ElementTree
+from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+NY = ZoneInfo("America/New_York")
+TIERS = [0, 100_000, 250_000, 500_000, 1_000_000]  # dollars a trade
+NO_SIDE = set("OQM6ZU4W")  # auctions, out-of-sequence and averaged prints can't have a side
+CHUNK, BUDGET = 5, float(os.environ.get("BUDGET_MIN", 330)) * 60
+SYMBOL = re.compile(r"^[A-Z]{1,6}(\.[A-Z]{1,2})?$")
+DATE = re.compile(r"^\d{4}-\d\d-\d\d$")
+
+
+class Folder:
+    def __init__(self, root): self.root = pathlib.Path(root)
+    def keys(self, prefix):
+        return sorted(str(p.relative_to(self.root)) for p in self.root.glob(prefix + "*") if p.is_file())
+    def get(self, key):
+        p = self.root / key
+        return p.read_bytes() if p.exists() else None
+    def put(self, key, body, zipped=False):
+        p = self.root / key; p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(body)
+    def delete(self, key): (self.root / key).unlink(missing_ok=True)
+
+
+class R2:
+    """the bucket over its S3 address, signed by hand (AWS SigV4) so the job needs nothing installed"""
+    def __init__(self):
+        e = os.environ
+        self.host = f"{e['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com"
+        self.bucket, self.id, self.secret = e["R2_BUCKET"], e["R2_ACCESS_KEY_ID"], e["R2_SECRET_ACCESS_KEY"]
+
+    def call(self, method, key="", query=None, body=b"", headers=None):
+        now = datetime.now(timezone.utc)
+        stamp, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+        path = urllib.parse.quote(f"/{self.bucket}" + (f"/{key}" if key else ""), safe="/-_.~")
+        q = "&".join(f"{urllib.parse.quote(k, safe='-_.~')}={urllib.parse.quote(v, safe='-_.~')}" for k, v in sorted((query or {}).items()))
+        digest = hashlib.sha256(body).hexdigest()
+        signed = {"host": self.host, "x-amz-content-sha256": digest, "x-amz-date": stamp}
+        names = ";".join(signed)
+        request = "\n".join([method, path, q, "".join(f"{k}:{v}\n" for k, v in signed.items()), names, digest])
+        scope = f"{day}/auto/s3/aws4_request"
+        k = f"AWS4{self.secret}".encode()
+        for part in (day, "auto", "s3", "aws4_request"): k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+        sig = hmac.new(k, "\n".join(["AWS4-HMAC-SHA256", stamp, scope, hashlib.sha256(request.encode()).hexdigest()]).encode(), hashlib.sha256).hexdigest()
+        send = {**signed, **(headers or {}), "Authorization": f"AWS4-HMAC-SHA256 Credential={self.id}/{scope}, SignedHeaders={names}, Signature={sig}"}
+        url = f"https://{self.host}{path}" + (f"?{q}" if q else "")
+        for attempt in range(4):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, data=body if method == "PUT" else None, headers=send, method=method), timeout=60) as r:
+                    return r.read()
+            except urllib.error.HTTPError as e:
+                if e.code == 404 and method == "GET": return None
+                if e.code < 500 or attempt == 3: raise
+            except Exception:
+                if attempt == 3: raise
+            time.sleep(3)
+
+    def keys(self, prefix):
+        out, more = [], {}
+        while True:
+            x = ElementTree.fromstring(self.call("GET", query={"list-type": "2", "prefix": prefix, **more}))
+            ns_ = x.tag.split("}")[0] + "}" if x.tag.startswith("{") else ""
+            out += [c.findtext(f"{ns_}Key") for c in x.findall(f"{ns_}Contents")]
+            token = x.findtext(f"{ns_}NextContinuationToken")
+            if not token: return sorted(out)
+            more = {"continuation-token": token}
+    def get(self, key): return self.call("GET", key)
+    def put(self, key, body, zipped=False):
+        self.call("PUT", key, body=body, headers={"Content-Type": "application/json", **({"Content-Encoding": "gzip"} if zipped else {})})
+    def delete(self, key): self.call("DELETE", key)
+
+
+lock, last_call = threading.Lock(), [0.0]
+
+def api(url):
+    head = {"APCA-API-KEY-ID": os.environ["APCA_API_KEY_ID"], "APCA-API-SECRET-KEY": os.environ["APCA_API_SECRET_KEY"]}
+    for _ in range(6):
+        with lock:  # 150 a minute, leaving room under the free plan's 200 for the app's own charts
+            wait = last_call[0] + 0.4 - time.time()
+            if wait > 0: time.sleep(wait)
+            last_call[0] = time.time()
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=head), timeout=60) as r: return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code != 429 and e.code < 500: break
+            time.sleep(20)
+        except Exception:
+            time.sleep(5)
+    raise IOError("data request failed")
+
+def pages(sym, kind, **q):
+    q |= {"limit": 10000, "feed": "sip"}
+    while True:
+        j = api(f"https://data.alpaca.markets/v2/stocks/{urllib.parse.quote(sym)}/{kind}?{urllib.parse.urlencode(q)}")
+        yield from j.get(kind) or []
+        if not j.get("next_page_token"): return
+        q["page_token"] = j["next_page_token"]
+
+
+_seconds = {}
+def ns(t):
+    """RFC 3339 with up to nine decimals -> nanoseconds since 1970"""
+    head = t[:19]
+    b = _seconds.get(head)
+    if b is None: b = _seconds[head] = int(datetime.fromisoformat(head).replace(tzinfo=timezone.utc).timestamp())
+    frac = t[20:-1] if t[19] == "." else ""
+    return b * 1_000_000_000 + (int(frac.ljust(9, "0")) if frac else 0)
+
+def count(trades, quotes=None):
+    """hour -> 40 numbers: volume and bought-minus-sold for venue (exchange, off) x place (at / beyond the bid or ask,
+    between) x dollar size. `quotes` None: sides come from up / down ticks, and everything sits in "at / beyond"."""
+    hours = {}
+    quotes = iter(quotes or ())
+    nxt = next(quotes, None)
+    bid = ask = None
+    last, way = None, 0
+    for tr in trades:
+        t = ns(tr["t"])
+        while nxt is not None and ns(nxt["t"]) < t:
+            if nxt["bp"] > 0 and nxt["ap"] >= nxt["bp"]: bid, ask = nxt["bp"], nxt["ap"]  # a crossed quote is skipped
+            nxt = next(quotes, None)
+        if NO_SIDE & set(tr.get("c") or []): continue
+        size, price = tr["s"], tr["p"]
+        if last is not None and price != last: way = 1 if price > last else -1
+        last = price
+        side, between = way, 0
+        if bid is not None:
+            mid = (bid + ask) / 2
+            if abs(price - mid) > 1e-9: side = 1 if price > mid else -1
+            between = int(bid + 1e-9 < price < ask - 1e-9)
+        cell = (tr.get("x") == "D") * 10 + between * 5 + bisect_right(TIERS, price * size) - 1
+        start = (t // 1_000_000_000 - 1800) // 3600 * 3600 + 1800  # hours start at :30, like the chart's
+        row = hours.get(start)
+        if row is None: row = hours[start] = [0] * 40
+        row[2 * cell] += size
+        row[2 * cell + 1] += side * size
+    return [[h, *hours[h]] for h in sorted(hours)]
+
+def session(date):
+    d = datetime.fromisoformat(date).replace(tzinfo=NY)
+    z = lambda h, m: d.replace(hour=h, minute=m).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return z(9, 29), z(9, 30), z(16, 0)
+
+def one_day(sym, date, quoted):
+    early, opened, closed = session(date)
+    quotes = pages(sym, "quotes", start=early, end=closed) if quoted else None
+    return count(pages(sym, "trades", start=opened, end=closed), quotes)
+
+def trading_days(sym, start):
+    now = datetime.now(NY)
+    done_today = now.date() if (now.hour, now.minute) >= (16, 20) else now.date() - timedelta(days=1)
+    bars = pages(sym, "bars", timeframe="1Day", start=start, end=(now - timedelta(minutes=20)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    return [d for d in (b["t"][:10] for b in bars) if start <= d <= done_today.isoformat()]
+
+
+def load(store, sym):
+    raw = store.get(f"data/{sym}.json.gz")
+    if raw is None: return {"v": 1, "tiers": TIERS, "days": {}}
+    return json.loads(gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw)
+
+def save(store, sym, doc):
+    store.put(f"data/{sym}.json.gz", gzip.compress(json.dumps(doc, separators=(",", ":")).encode(), 6), zipped=True)
+
+def jobs(store):
+    """(request key or None, symbol, first day) — one-offs first, then the daily list"""
+    out = []
+    def add(key, sym, start):
+        if isinstance(sym, str) and SYMBOL.match(sym) and isinstance(start, str) and DATE.match(start): out.append((key, sym, start))
+    for key in store.keys("requests/"):
+        before = len(out)
+        try:
+            r = json.loads(store.get(key))
+            add(key, r.get("symbol"), r.get("from"))
+        except Exception:
+            pass
+        if len(out) == before:  # unreadable, or not a symbol and a date: it would be refused for ever
+            store.delete(key)
+            print("a bad request was removed", flush=True)
+    raw = store.get("daily.json")
+    if raw:
+        d = json.loads(raw)
+        for sym in d.get("symbols", []): add(None, sym, d.get("from"))
+    return out
+
+def run(store):
+    t0, days_of, broken, done = time.time(), {}, set(), 0
+    docs = {}  # only this job writes them, so each is read once: reads are billed by the call
+    while time.time() - t0 < BUDGET:
+        queue = jobs(store)  # read afresh each time, so a new request jumps the line
+        pick = None
+        for quoted in (False, True):  # everything by ticks first, then again with quotes
+            for n, (key, sym, start) in enumerate(queue):
+                if (sym, quoted) in broken: continue
+                try:
+                    if (sym, start) not in days_of: days_of[sym, start] = trading_days(sym, start)
+                    if sym not in docs: docs[sym] = load(store, sym)
+                    doc = docs[sym]
+                except Exception as e:
+                    broken |= {(sym, False), (sym, True)}
+                    print(f"item {n}: could not start ({type(e).__name__})", flush=True); continue
+                todo = [d for d in reversed(days_of[sym, start]) if d not in doc["days"] or (quoted and not doc["days"][d]["q"])]
+                if todo: pick = (n, sym, quoted, doc, todo[:CHUNK], len(todo)); break
+                if quoted and key: store.delete(key)
+            if pick: break
+        if not pick: break
+        n, sym, quoted, doc, chunk, left = pick
+        def get(date):
+            try: return date, one_day(sym, date, quoted)
+            except Exception as e:
+                print(f"item {n}: a day failed ({type(e).__name__})", flush=True); return date, None
+        with ThreadPoolExecutor(len(chunk)) as ex: got = [(d, h) for d, h in ex.map(get, chunk) if h is not None]
+        for date, hours in got: doc["days"][date] = {"q": int(quoted), "h": hours}
+        doc["pending"] = left - len(got)
+        save(store, sym, doc)
+        done += len(got)
+        if len(got) < len(chunk): broken.add((sym, quoted))  # try again next run rather than loop on it
+        print(f"item {n}: {len(got)} days {'with quotes' if quoted else 'by ticks'}, {left - len(got)} left", flush=True)
+    print(f"done: {done} days in {(time.time() - t0) / 60:.0f} min", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        run(Folder(os.environ["STORE_DIR"]) if os.environ.get("STORE_DIR") else R2())
+    except BaseException as e:  # a traceback could carry a symbol or an address into the public log
+        print(f"stopped ({type(e).__name__})", flush=True)
+        raise SystemExit(1)
