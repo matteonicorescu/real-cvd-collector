@@ -8,8 +8,9 @@ Result, per symbol:
   data/<symbol>/<YYYY-MM>.json.gz {date: {"q", "all", "n", "h": {hour: [level, cell, volume, net, ...]}, "big": [...]}}
     level: price = (1 + STEP) ** level, the same grid every day, so days add up into a volume profile
     cell:  venue (0 exchange, 1 off) * 10 + place (0 at / beyond the bid or ask, 1 between) * 5 + dollar size 0-4
+           20-24: the opening and closing auctions, by dollar size (net always 0)
     big:   every trade of BIG dollars or more: [second, price, shares, side, cell]
-    all, n: every share and trade seen, including ones with no side, to check a day is complete
+    all, n: every share and trade seen apart from the closing cross, to check a day against its candles
 Prices and shares are as traded (a later split is for the reader to apply).
 Newest days come first, judged by up / down ticks; a second pass redoes them against the bid and ask. A day is listed in
 the index only after its figures are saved, so a stopped run repeats work and never skips it.
@@ -27,7 +28,9 @@ from zoneinfo import ZoneInfo
 NY = ZoneInfo("America/New_York")
 TIERS = [0, 100_000, 250_000, 500_000, 1_000_000]  # dollars a trade
 STEP, BIG = 0.001, 1_000_000
-NO_SIDE = set("OQM6ZU4W")  # auctions, out-of-sequence and averaged prints can't have a side
+NO_SIDE = set("ZU4W")     # out-of-sequence and averaged prints: no side, and no true price either
+AUCTION = set("O6")       # the opening and closing crosses: real volume at a price, bought by one as much as sold
+COPIES = set("QM9")       # "official open / close" lines repeat the cross, so they are not volume
 CHUNK, BUDGET = 5, float(os.environ.get("BUDGET_MIN", 290)) * 60
 SYMBOL = re.compile(r"^[A-Z]{1,6}(\.[A-Z]{1,2})?$")
 DATE = re.compile(r"^\d{4}-\d\d-\d\d$")
@@ -129,9 +132,9 @@ def ns(t):
     frac = t[20:-1] if t[19] == "." else ""
     return b * 1_000_000_000 + (int(frac.ljust(9, "0")) if frac else 0)
 
-def count(trades, quotes=None):
+def count(trades, quotes=None, closed=None):
     """One day: (hour -> {(level, cell): [volume, bought minus sold]}, big trades, all shares, all trades).
-    `quotes` None: sides come from up / down ticks, and everything counts as "at / beyond"."""
+    `quotes` None: sides come from up / down ticks, and everything counts as "at / beyond". `closed`: 16:00 in seconds."""
     hours, big, shares, n = {}, [], 0, 0
     quotes = iter(quotes or ())
     nxt = next(quotes, None)
@@ -143,18 +146,25 @@ def count(trades, quotes=None):
             if nxt["bp"] > 0 and nxt["ap"] >= nxt["bp"]: bid, ask = nxt["bp"], nxt["ap"]  # a crossed quote is skipped
             nxt = next(quotes, None)
         size, price = tr["s"], tr["p"]
-        shares += size; n += 1
-        if price <= 0 or NO_SIDE & set(tr.get("c") or []): continue
-        if last is not None and price != last: way = 1 if price > last else -1
-        last = price
-        side, between = way, 0
-        if bid is not None:
-            mid = (bid + ask) / 2
-            if abs(price - mid) > 1e-9: side = 1 if price > mid else -1
-            between = int(bid + 1e-9 < price < ask - 1e-9)
-        cell = (tr.get("x") == "D") * 10 + between * 5 + bisect_right(TIERS, price * size) - 1
+        codes = set(tr.get("c") or [])
+        if COPIES & codes: continue
         sec = t // 1_000_000_000
-        start = (sec - 1800) // 3600 * 3600 + 1800  # hours start at :30, like the chart's
+        if closed and sec >= closed and "6" not in codes: continue  # after the close only the closing cross belongs to the day
+        if "6" not in codes: shares += size; n += 1
+        if price <= 0 or NO_SIDE & codes: continue
+        tier = bisect_right(TIERS, price * size) - 1
+        if AUCTION & codes:
+            side, cell = 0, 20 + tier
+        else:
+            if last is not None and price != last: way = 1 if price > last else -1
+            last = price
+            side, between = way, 0
+            if bid is not None:
+                mid = (bid + ask) / 2
+                if abs(price - mid) > 1e-9: side = 1 if price > mid else -1
+                between = int(bid + 1e-9 < price < ask - 1e-9)
+            cell = (tr.get("x") == "D") * 10 + between * 5 + tier
+        start = (min(sec, closed - 1 if closed else sec) - 1800) // 3600 * 3600 + 1800  # hours start at :30, like the chart's
         row = hours.get(start)
         if row is None: row = hours[start] = {}
         key = (math.floor(math.log(price) / per), cell)
@@ -170,15 +180,28 @@ def packed(day, quoted):
     return {"q": int(quoted), "all": shares, "n": n, "big": big,
             "h": {str(h): [v for (level, cell), (vol, net) in sorted(hours[h].items()) for v in (level, cell, vol, net)] for h in sorted(hours)}}
 
+_closes = {}
+
+def close_of(date):
+    """(hour, minute) the exchange closed that day: 13:00 on half days"""
+    if date not in _closes:
+        q = urllib.parse.urlencode({"start": f"{date[:4]}-01-01", "end": f"{date[:4]}-12-31"})
+        try: rows = api(f"https://paper-api.alpaca.markets/v2/calendar?{q}")
+        except IOError: rows = api(f"https://api.alpaca.markets/v2/calendar?{q}")  # live keys use this address
+        _closes.update({r["date"]: tuple(map(int, r["close"].split(":"))) for r in rows})
+    return _closes[date]
+
 def session(date):
     d = datetime.fromisoformat(date).replace(tzinfo=NY)
     z = lambda h, m: d.replace(hour=h, minute=m).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return z(9, 29), z(9, 30), z(16, 0)
+    h, m = close_of(date)
+    return z(9, 29), z(9, 30), z(h, m), z(h, m + 10)
 
 def one_day(sym, date, quoted):
-    early, opened, closed = session(date)
+    early, opened, closed, late = session(date)
     quotes = pages(sym, "quotes", start=early, end=closed) if quoted else None
-    day = count(pages(sym, "trades", start=opened, end=closed), quotes)
+    at_close = int(datetime.fromisoformat(closed.replace("Z", "+00:00")).timestamp())
+    day = count(pages(sym, "trades", start=opened, end=late), quotes, at_close)  # the closing cross prints just after 16:00
     if not day[0]: raise IOError("an empty day")  # the stock has a daily candle, so trades are missing: ask again later
     return day
 
@@ -212,7 +235,7 @@ def save(store, sym, index, got, left):
     write(store, f"data/{sym}/index.json.gz", index)
 
 def jobs(store):
-    """(request key or None, symbol, first day) — one-offs first, then the daily list"""
+    """(request key or None, symbol, first day) — one-offs first, then the daily list, then its older history"""
     out = []
     def add(key, sym, start):
         if isinstance(sym, str) and SYMBOL.match(sym) and isinstance(start, str) and DATE.match(start): out.append((key, sym, start))
@@ -229,7 +252,9 @@ def jobs(store):
     raw = store.get("daily.json")
     if raw:
         d = json.loads(raw)
-        for sym in d.get("symbols", []): add(None, sym, d.get("from"))
+        for sym in d.get("symbols", []):
+            add(None, sym, d.get("from"))
+            if d.get("then"): add(None, sym, d.get("then"))  # older history, attached once everything from "from" is in
     return out
 
 def run(store):
@@ -238,10 +263,12 @@ def run(store):
     while time.time() - t0 < BUDGET:
         queue = list(enumerate(jobs(store)))  # read afresh each time, so a new request jumps the line
         pick = None
-        for quoted in (False, True):  # everything by ticks first, then again with quotes
-            for asked in (True, False):  # what was asked for by hand, then the daily list
+        firsts = sorted({start for _, (key, _, start) in queue if not key}, reverse=True)  # the recent range, then "then"
+        # asked for by hand, then the daily list range by range; within each, ticks first and then again with quotes
+        for asked, first in [(True, None)] + [(False, f) for f in firsts]:
+            for quoted in (False, True):
                 for n, (key, sym, start) in queue:
-                    if bool(key) != asked or (sym, quoted) in broken: continue
+                    if bool(key) != asked or (not asked and start != first) or (sym, quoted) in broken: continue
                     try:
                         if (sym, start) not in days_of: days_of[sym, start] = trading_days(sym, start)
                         if sym not in docs: docs[sym] = load(store, sym)
