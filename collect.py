@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 NY = ZoneInfo("America/New_York")
 TIERS = [0, 100_000, 250_000, 500_000, 1_000_000]  # dollars a trade
 NO_SIDE = set("OQM6ZU4W")  # auctions, out-of-sequence and averaged prints can't have a side
-CHUNK, BUDGET = 5, float(os.environ.get("BUDGET_MIN", 330)) * 60
+CHUNK, BUDGET = 5, float(os.environ.get("BUDGET_MIN", 290)) * 60
 SYMBOL = re.compile(r"^[A-Z]{1,6}(\.[A-Z]{1,2})?$")
 DATE = re.compile(r"^\d{4}-\d\d-\d\d$")
 
@@ -199,21 +199,26 @@ def run(store):
     t0, days_of, broken, done = time.time(), {}, set(), 0
     docs = {}  # only this job writes them, so each is read once: reads are billed by the call
     while time.time() - t0 < BUDGET:
-        queue = jobs(store)  # read afresh each time, so a new request jumps the line
+        queue = list(enumerate(jobs(store)))  # read afresh each time, so a new request jumps the line
         pick = None
         for quoted in (False, True):  # everything by ticks first, then again with quotes
-            for n, (key, sym, start) in enumerate(queue):
-                if (sym, quoted) in broken: continue
-                try:
-                    if (sym, start) not in days_of: days_of[sym, start] = trading_days(sym, start)
-                    if sym not in docs: docs[sym] = load(store, sym)
-                    doc = docs[sym]
-                except Exception as e:
-                    broken |= {(sym, False), (sym, True)}
-                    print(f"item {n}: could not start ({type(e).__name__})", flush=True); continue
-                todo = [d for d in reversed(days_of[sym, start]) if d not in doc["days"] or (quoted and not doc["days"][d]["q"])]
-                if todo: pick = (n, sym, quoted, doc, todo[:CHUNK], len(todo)); break
-                if quoted and key: store.delete(key)
+            for asked in (True, False):  # what was asked for by hand, then the daily list
+                for n, (key, sym, start) in queue:
+                    if bool(key) != asked or (sym, quoted) in broken: continue
+                    try:
+                        if (sym, start) not in days_of: days_of[sym, start] = trading_days(sym, start)
+                        if sym not in docs: docs[sym] = load(store, sym)
+                        doc = docs[sym]
+                    except Exception as e:
+                        broken |= {(sym, False), (sym, True)}
+                        print(f"item {n}: could not start ({type(e).__name__})", flush=True); continue
+                    todo = [d for d in reversed(days_of[sym, start]) if d not in doc["days"] or (quoted and not doc["days"][d]["q"])]
+                    if not todo:
+                        if quoted and key: store.delete(key)
+                        continue
+                    # newest first across all of them: whichever is missing the most recent day goes next
+                    if pick is None or todo[0] > pick[4][0]: pick = (n, sym, quoted, doc, todo[:CHUNK], len(todo))
+                if pick: break
             if pick: break
         if not pick: break
         n, sym, quoted, doc, chunk, left = pick
@@ -229,6 +234,8 @@ def run(store):
         if len(got) < len(chunk): broken.add((sym, quoted))  # try again next run rather than loop on it
         print(f"item {n}: {len(got)} days {'with quotes' if quoted else 'by ticks'}, {left - len(got)} left", flush=True)
     print(f"done: {done} days in {(time.time() - t0) / 60:.0f} min", flush=True)
+    if time.time() - t0 >= BUDGET and os.environ.get("GITHUB_OUTPUT"):  # out of time, not out of work: ask to be run again
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f: f.write("more=1\n")
 
 
 if __name__ == "__main__":
