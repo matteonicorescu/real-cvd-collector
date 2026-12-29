@@ -6,9 +6,11 @@ The bucket says what to do, so nothing here names a stock:
 Result, per symbol:
   data/<symbol>/index.json.gz     {"step", "tiers", "days": {date: quoted 0/1}, "pending"}
   data/<symbol>/<YYYY-MM>.json.gz {date: {"q", "all", "n", "h": {hour: [level, cell, volume, net, ...]}, "big": [...]}}
+  data/<symbol>/<YYYY-MM>.ext.json.gz  the same for pre-market (from 4:00) and after-hours (to 20:00); listed in the index
+                                  under "ext". The overnight session (20:00-4:00) is not in this feed.
     level: price = (1 + STEP) ** level, the same grid every day, so days add up into a volume profile
     cell:  venue (0 exchange, 1 off) * 10 + place (0 at / beyond the bid or ask, 1 between) * 5 + dollar size 0-4
-           20-24: the opening and closing auctions, by dollar size (net always 0)
+           20-24: no side (net always 0): the opening and closing auctions, and agreed blocks
     big:   every trade of BIG dollars or more: [second, price, shares, side, cell]
     all, n: every share and trade seen apart from the closing cross, to check a day against its candles
 Prices and shares are as traded (a later split is for the reader to apply).
@@ -28,7 +30,9 @@ from zoneinfo import ZoneInfo
 NY = ZoneInfo("America/New_York")
 TIERS = [0, 100_000, 250_000, 500_000, 1_000_000]  # dollars a trade
 STEP, BIG = 0.001, 1_000_000
-NO_SIDE = set("ZU4W")     # out-of-sequence and averaged prints: no side, and no true price either
+NO_SIDE = set("ZUW4")       # out of sequence, averaged or derived prices: no side, and no true price either
+                            # ("B" means averaged too, but only on tapes A and B; on C it is an ordinary print)
+AGREED = set("P7V")         # blocks agreed elsewhere or priced at an earlier moment (contingent, closing price): volume, no side
 AUCTION = set("O6")       # the opening and closing crosses: real volume at a price, bought by one as much as sold
 COPIES = set("QM9")       # "official open / close" lines repeat the cross, so they are not volume
 CHUNK, BUDGET = 5, float(os.environ.get("BUDGET_MIN", 290)) * 60
@@ -151,9 +155,9 @@ def count(trades, quotes=None, closed=None):
         sec = t // 1_000_000_000
         if closed and sec >= closed and "6" not in codes: continue  # after the close only the closing cross belongs to the day
         if "6" not in codes: shares += size; n += 1
-        if price <= 0 or NO_SIDE & codes: continue
+        if price <= 0 or NO_SIDE & codes or ("B" in codes and tr.get("z") in ("A", "B")): continue
         tier = bisect_right(TIERS, price * size) - 1
-        if AUCTION & codes:
+        if (AUCTION | AGREED) & codes:
             side, cell = 0, 20 + tier
         else:
             if last is not None and price != last: way = 1 if price > last else -1
@@ -197,6 +201,21 @@ def session(date):
     h, m = close_of(date)
     return z(9, 29), z(9, 30), z(h, m), z(h, m + 10)
 
+def extended(sym, date, quoted):
+    """pre-market and after-hours together; the closing cross stays with the regular day. A quiet stock may have none."""
+    d = datetime.fromisoformat(date).replace(tzinfo=NY)
+    z = lambda h, m: d.replace(hour=h, minute=m).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    close = close_of(date)
+    hours, big, shares, n = {}, [], 0, 0
+    for first, start, end in (((3, 59), (4, 0), (9, 30)), (close, close, (20, 0))):
+        quotes = pages(sym, "quotes", start=z(*first), end=z(*end)) if quoted else None
+        edge = z(*end)[:19]  # the end is asked for inclusively: a trade on the dot belongs to the next part
+        trades = (t for t in pages(sym, "trades", start=z(*start), end=z(*end))
+                  if "6" not in (t.get("c") or []) and t["t"][:19] < edge)
+        h, b, sh, k = count(trades, quotes)
+        hours.update(h); big += b; shares += sh; n += k
+    return hours, big, shares, n
+
 def one_day(sym, date, quoted):
     early, opened, closed, late = session(date)
     quotes = pages(sym, "quotes", start=early, end=closed) if quoted else None
@@ -223,14 +242,14 @@ def write(store, key, doc):
 def load(store, sym):
     return read(store, f"data/{sym}/index.json.gz") or {"v": 2, "step": STEP, "big": BIG, "tiers": TIERS, "days": {}}
 
-def save(store, sym, index, got, left):
+def save(store, sym, index, got, left, ext=False):
     """the month files first, the index last: a day is listed only once its figures are in"""
     for month in sorted({d[:7] for d in got}):
-        key = f"data/{sym}/{month}.json.gz"
+        key = f"data/{sym}/{month}{'.ext' if ext else ''}.json.gz"
         doc = read(store, key) or {}
         doc.update({d: v for d, v in got.items() if d[:7] == month})
         write(store, key, doc)
-    index["days"].update({d: v["q"] for d, v in got.items()})
+    index.setdefault("ext" if ext else "days", {}).update({d: v["q"] for d, v in got.items()})
     index["pending"] = left
     write(store, f"data/{sym}/index.json.gz", index)
 
@@ -264,45 +283,47 @@ def run(store):
         queue = list(enumerate(jobs(store)))  # read afresh each time, so a new request jumps the line
         pick = None
         firsts = sorted({start for _, (key, _, start) in queue if not key}, reverse=True)  # the recent range, then "then"
-        # asked for by hand, then the daily list range by range; within each, ticks first and then again with quotes
+        # asked for by hand, then the daily list range by range; within each, market hours before the hours around them,
+        # and ticks first, then again with quotes
         for asked, first in [(True, None)] + [(False, f) for f in firsts]:
-            for quoted in (False, True):
+            for ext, quoted in ((False, False), (False, True), (True, False), (True, True)):
                 for n, (key, sym, start) in queue:
-                    if bool(key) != asked or (not asked and start != first) or (sym, quoted) in broken: continue
+                    if bool(key) != asked or (not asked and start != first) or (sym, quoted, ext) in broken: continue
                     try:
                         if (sym, start) not in days_of: days_of[sym, start] = trading_days(sym, start)
                         if sym not in docs: docs[sym] = load(store, sym)
                         doc = docs[sym]
                     except Exception as e:
-                        broken |= {(sym, False), (sym, True)}
+                        broken |= {(sym, q, x) for q in (False, True) for x in (False, True)}
                         print(f"item {n}: could not start ({type(e).__name__})", flush=True); continue
-                    todo = [d for d in reversed(days_of[sym, start]) if d not in doc["days"] or (quoted and not doc["days"][d])]
+                    table = doc.get("ext", {}) if ext else doc["days"]
+                    todo = [d for d in reversed(days_of[sym, start]) if d not in table or (quoted and not table[d])]
                     if not todo:
-                        if quoted and key: store.delete(key)
+                        if ext and quoted and key and all(doc["days"].get(d) for d in days_of[sym, start]): store.delete(key)
                         continue
                     # newest first across all of them: whichever is missing the most recent day goes next
-                    if pick is None or todo[0] > pick[4][0]: pick = (n, sym, quoted, doc, todo[:CHUNK], len(todo))
+                    if pick is None or todo[0] > pick[5][0]: pick = (n, sym, quoted, ext, doc, todo[:CHUNK], len(todo))
                 if pick: break
             if pick: break
         if not pick:
             if not broken or retries >= 2: break
             retries += 1; broken.clear(); time.sleep(60)  # go back for whatever failed
             continue
-        n, sym, quoted, doc, chunk, left = pick
+        n, sym, quoted, ext, doc, chunk, left = pick
         def get(date):
-            try: return date, one_day(sym, date, quoted)
+            try: return date, (extended if ext else one_day)(sym, date, quoted)
             except Exception as e:
                 print(f"item {n}: a day failed ({type(e).__name__})", flush=True); return date, None
         with ThreadPoolExecutor(len(chunk)) as ex: got = {d: packed(day, quoted) for d, day in ex.map(get, chunk) if day is not None}
         try:
-            if got: save(store, sym, doc, got, left - len(got))
+            if got: save(store, sym, doc, got, left - len(got), ext)
         except Exception as e:
             docs.pop(sym, None)  # read it again: what is in the bucket is what counts
-            broken.add((sym, quoted))
+            broken.add((sym, quoted, ext))
             print(f"item {n}: could not save ({type(e).__name__})", flush=True); continue
         done += len(got)
-        if len(got) < len(chunk): broken.add((sym, quoted))  # try again next run rather than loop on it
-        print(f"item {n}: {len(got)} days {'with quotes' if quoted else 'by ticks'}, {left - len(got)} left", flush=True)
+        if len(got) < len(chunk): broken.add((sym, quoted, ext))  # try again next run rather than loop on it
+        print(f"item {n}: {len(got)} days {'with quotes' if quoted else 'by ticks'}{' (outside market hours)' if ext else ''}, {left - len(got)} left", flush=True)
     print(f"done: {done} days in {(time.time() - t0) / 60:.0f} min", flush=True)
     if time.time() - t0 >= BUDGET and os.environ.get("GITHUB_OUTPUT"):  # out of time, not out of work: ask to be run again
         with open(os.environ["GITHUB_OUTPUT"], "a") as f: f.write("more=1\n")
